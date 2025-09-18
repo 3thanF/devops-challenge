@@ -1,0 +1,26 @@
+pipeline {
+  agent any
+  stages {
+    stage('Build') {
+      steps {
+        script {
+          docker.build("localhost:5000/myapp:${env.BUILD_ID}")
+        }
+      }
+    }
+    stage('Push') {
+      steps {
+        script {
+          docker.withRegistry('http://localhost:5000') {
+            docker.image("localhost:5000/myapp:${env.BUILD_ID}").push()
+          }
+        }
+      }
+    }
+    stage('Deploy') {
+      steps {
+        sh "kubectl apply -f kubernetes/manifests/staging/deployment.yaml"
+      }
+    }
+  }
+}
