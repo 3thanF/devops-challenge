@@ -1,0 +1,9 @@
+# Required plugins for CI/CD pipeline
+git:latest
+docker-workflow:latest
+kubernetes:latest
+pipeline-aws:latest
+blueocean:latest
+html-publisher:latest
+email-ext:latest
+credentials-binding:latest
