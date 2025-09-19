@@ -95,6 +95,18 @@ The project implements a complete DevOps toolchain running on local infrastructu
 +-------------------------------------------------------+
 ```
 
+
+
+```mermaid
+graph TB
+    Git[Git Repository] --> Jenkins[Jenkins CI/CD Pipeline]
+    Jenkins --> Terraform[Terraform Infrastructure]
+    Jenkins --> Docker[Build & Push Docker Image]
+    Docker --> Registry[Local Docker Registry]
+    Registry --> Kubernetes[Kubernetes Deployment]
+    Kubernetes --> App[Sample Application]
+```
+
 ## Data Flow
 
 1. **Code Commit** → Git repository triggers Jenkins pipeline
@@ -104,6 +116,7 @@ The project implements a complete DevOps toolchain running on local infrastructu
 5. **Security Scan** → Container image scanned for vulnerabilities
 6. **Deployment** → Application deployed to Kubernetes using manifests/Helm
 7. **Rollback Preparation** → Git tagging and manifest storage for recovery
+
 
 ## Key Design Decisions
 
