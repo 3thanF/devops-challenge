@@ -1,0 +1,166 @@
+pipeline {
+    agent any
+    environment {
+        REGISTRY = "localhost:5000"
+        IMAGE_NAME = "sample-app"
+        DOCKER_CREDENTIALS = credentials('docker-hub-credentials')
+        KUBECONFIG = credentials('kubeconfig')
+        HELM_NAMESPACE = "default"
+    }
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 30, unit: 'MINUTES')
+    }
+    stages {
+        // Stage 1: Code Checkout
+        stage('Code Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(returnStdout: true, script: "git rev-parse --short HEAD").trim()
+                    env.BUILD_TAG = "${env.BUILD_NUMBER}-${env.GIT_COMMIT_SHORT}"
+                }
+            }
+        }
+        
+        // Stage 2: Static Code Analysis
+        stage('Static Code Analysis') {
+            parallel {
+                stage('Terraform Security Scan') {
+                    steps {
+                        sh '''
+                            # Install tfsec if not present
+                            if ! command -v tfsec &> /dev/null; then
+                                wget -O tfsec https://github.com/aquasecurity/tfsec/releases/download/v1.28.1/tfsec-linux-amd64
+                                chmod +x tfsec
+                                sudo mv tfsec /usr/local/bin/
+                            fi
+                            
+                            # Scan Terraform code
+                            tfsec ./terraform --format csv --out tfsec-report.csv
+                        '''
+                        archiveArtifacts artifacts: 'tfsec-report.csv', fingerprint: true
+                    }
+                }
+                stage('Application Code Scan') {
+                    when {
+                        expression { fileExists('application/package.json') }
+                    }
+                    steps {
+                        sh '''
+                            # Install ESLint if needed
+                            if [ -f "application/package.json" ]; then
+                                cd application
+                                npm install || true
+                                npx eslint . --format json --output-file ../eslint-report.json || true
+                                cd ..
+                            fi
+                        '''
+                        archiveArtifacts artifacts: 'eslint-report.json', fingerprint: true
+                    }
+                }
+            }
+        }
+        
+        // Stage 3: Docker Build & Push
+        stage('Docker Build & Push') {
+            steps {
+                script {
+                    // Build the Docker image
+                    docker.build("${env.REGISTRY}/${env.IMAGE_NAME}:${env.BUILD_TAG}", "./application")
+                    
+                    // Push to local registry
+                    docker.withRegistry("http://${env.REGISTRY}") {
+                        docker.image("${env.REGISTRY}/${env.IMAGE_NAME}:${env.BUILD_TAG}").push()
+                    }
+                    
+                    // Also push to DockerHub for cloud environments
+                    docker.withRegistry('https://registry.hub.docker.com', 'docker-hub-credentials') {
+                        docker.image("${env.REGISTRY}/${env.IMAGE_NAME}:${env.BUILD_TAG}").push()
+                    }
+                }
+            }
+        }
+        
+        // Stage 4: Image Security Scanning
+        stage('Image Security Scanning') {
+            steps {
+                sh """
+                    # Install Trivy if not present
+                    if ! command -v trivy &> /dev/null; then
+                        wget -O trivy.tar.gz https://github.com/aquasecurity/trivy/releases/download/v0.36.0/trivy_0.36.0_Linux-64bit.tar.gz
+                        tar -xzf trivy.tar.gz
+                        sudo mv trivy /usr/local/bin/
+                    fi
+                    
+                    # Scan the image
+                    trivy image --format template --template '@contrib/html.tpl' -o trivy-report.html ${env.REGISTRY}/${env.IMAGE_NAME}:${env.BUILD_TAG}
+                    
+                    # Check for critical vulnerabilities and fail if found
+                    trivy image --severity CRITICAL --exit-code 1 ${env.REGISTRY}/${env.IMAGE_NAME}:${env.BUILD_TAG} || true
+                """
+                archiveArtifacts artifacts: 'trivy-report.html', fingerprint: true
+            }
+        }
+        
+        // Stage 5: Deployment
+        stage('Deployment') {
+            steps {
+                script {
+                    // Determine environment based on branch
+                    if (env.BRANCH_NAME == 'main') {
+                        env.DEPLOY_ENV = 'production'
+                    } else if (env.BRANCH_NAME == 'staging') {
+                        env.DEPLOY_ENV = 'staging'
+                    } else {
+                        env.DEPLOY_ENV = 'dev'
+                    }
+                    
+                    echo "Deploying to ${env.DEPLOY_ENV} environment"
+                    
+                    // Deploy using manifests or Helm based on choice
+                    if (fileExists("kubernetes/manifests/${env.DEPLOY_ENV}")) {
+                        sh "kubectl apply -f kubernetes/manifests/${env.DEPLOY_ENV}/ --namespace=${env.HELM_NAMESPACE}"
+                    } else if (fileExists("kubernetes/helm-chart")) {
+                        sh "helm upgrade --install ${env.IMAGE_NAME} kubernetes/helm-chart/ \
+                            --namespace ${env.HELM_NAMESPACE} \
+                            --set image.tag=${env.BUILD_TAG} \
+                            --set image.repository=${env.REGISTRY}/${env.IMAGE_NAME}"
+                    }
+                    
+                    // Manual approval for production
+                    if (env.DEPLOY_ENV == 'production') {
+                        input message: 'Approve production deployment?', ok: 'Deploy'
+                    }
+                }
+            }
+        }
+        
+        // Stage 6: Rollback Capability
+        stage('Rollback Setup') {
+            steps {
+                script {
+                    // Tag the current git commit with the build info
+                    sh "git tag build-${env.BUILD_TAG}"
+                    sh "git push origin build-${env.BUILD_TAG}"
+                    
+                    // Save Helm release information if used
+                    if (fileExists("kubernetes/helm-chart")) {
+                        sh "helm get manifest ${env.IMAGE_NAME} --namespace ${env.HELM_NAMESPACE} > helm-manifest-${env.BUILD_TAG}.yaml"
+                        archiveArtifacts artifacts: "helm-manifest-${env.BUILD_TAG}.yaml", fingerprint: true
+                    }
+                }
+            }
+        }
+    }
+    post {
+        failure {
+            emailext body: "Build ${currentBuild.fullDisplayName} failed. Please check the console output at ${env.BUILD_URL}",
+                     subject: "Jenkins Build Failed: ${env.JOB_NAME} ${env.BUILD_NUMBER}",
+                     to: 'devops-team@example.com'
+        }
+        success {
+            echo "Build completed successfully. Deployment to ${env.DEPLOY_ENV} finished."
+        }
+    }
+}

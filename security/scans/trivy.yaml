@@ -1,0 +1,10 @@
+# Trivy configuration
+skip-dirs:
+  - node_modules
+  - vendor
+
+severity:
+  - CRITICAL
+  - HIGH
+
+ignorefile: .trivyignore
